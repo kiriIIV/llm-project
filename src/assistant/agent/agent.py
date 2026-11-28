@@ -6,8 +6,8 @@ from collections.abc import Callable
 
 from assistant.agent.tools import TOOL_SCHEMAS, validate_tool_args
 from assistant.infra.erp_client import ErpNotFound, ErpRejected, ErpUnavailable
-from assistant.infra.grounding import find_codes
-from assistant.infra.llm import LLMClient, tool_message
+from assistant.infra.grounding import code_type, find_codes
+from assistant.infra.llm import LLMClient, LLMResponse, ToolCall, tool_message
 from assistant.infra.schemas import AgentResult, ToolStep
 
 REFUSAL = "В базе знаний не найдено."
@@ -30,7 +30,7 @@ def _unsupported(text, evidence):
     return bool(extra_codes or extra_orders or _numbers(text) - _numbers(evidence))
 
 
-def _quantity_was_requested(question, qty):
+def _requested_quantities(question):
     lowered = question.lower()
     quantities = re.findall(r"(?<![\w-])(\d+)\s*(?:шт\w*|единиц\w*)", lowered)
     quantities += re.findall(r"количеств\w*\s*[:=]?\s*(\d+)", lowered)
@@ -39,7 +39,64 @@ def _quantity_was_requested(question, qty):
     for word, number in words.items():
         if re.search(rf"\b{word}\s+(?:шт\w*|единиц\w*)", lowered):
             quantities.append(str(number))
-    return str(qty) in quantities
+    return {int(value) for value in quantities if int(value) > 0}
+
+
+def _quantity_was_requested(question, qty):
+    return qty in _requested_quantities(question)
+
+
+def _proposed_order(question, steps):
+    """Восстанавливает заказ из запроса и успешных чтений ERP, если модель просит подтверждение текстом."""
+    if not re.search(r"\b(?:оформи(?:те)?|создай(?:те)?|закажи(?:те)?)\b", question.lower()):
+        return None
+    quantities = _requested_quantities(question)
+    models = sorted({code for code in find_codes(question) if code_type(code) == "Model"})
+    if len(quantities) != 1 or len(models) != 1:
+        return None
+    priced = {
+        step.args["part_id"]
+        for step in steps
+        if step.tool == "get_price" and not step.error and step.result and "price_rub" in step.result
+        and not step.result.get("discontinued", False)
+    }
+    for step in reversed(steps):
+        if step.tool != "check_stock" or step.error or not step.result:
+            continue
+        part, warehouse = step.args.get("part_id"), step.args.get("warehouse")
+        if part not in priced or not warehouse or warehouse.lower().rstrip("аь") not in question.lower():
+            continue
+        qty = next(iter(quantities))
+        available = step.result.get("qty", 0)
+        if step.result.get("discontinued", False) or type(available) is not int or available < qty:
+            continue
+        args = {"part_id": part, "warehouse": warehouse, "qty": qty, "model": models[0]}
+        if validate_tool_args("create_service_order", args) is None:
+            return args
+    return None
+
+
+def _known_replacement(part, steps):
+    """Продолжает цепочку замен только по фактам успешного поиска."""
+    replacements = {}
+    for step in steps:
+        if step.error or not step.result:
+            continue
+        for fact in step.result.get("facts") or []:
+            if not isinstance(fact, str):
+                continue
+            left, separator, right = fact.partition(" -REPLACED_BY-> ")
+            if separator:
+                sources, targets = find_codes(left), find_codes(right)
+                if len(sources) == len(targets) == 1 and all(code_type(code) == "Part" for code in sources + targets):
+                    replacements[sources[0]] = targets[0]
+    latest, visited = part, set()
+    while latest in replacements:
+        if latest in visited:
+            return None
+        visited.add(latest)
+        latest = replacements[latest]
+    return latest if latest != part else None
 
 
 def _execute_with_retries(function, arguments):
@@ -90,7 +147,8 @@ def run_agent(
             break
         response = llm.chat(messages, tools=TOOL_SCHEMAS)
         messages.append(response.as_message())
-        if not response.tool_calls:
+        calls = response.tool_calls
+        if not calls:
             text = response.content.strip()
             evidence = _evidence(question, steps)
             if _unsupported(text, evidence):
@@ -107,6 +165,7 @@ def run_agent(
                 text = corrected.content.strip()
                 if corrected.tool_calls or _unsupported(text, evidence):
                     return AgentResult(REFUSAL, steps, sorted(sources), refused=True)
+                messages.append(corrected.as_message())
             if not text:
                 text = REFUSAL
                 refused = True
@@ -117,9 +176,14 @@ def run_agent(
                 and "данные erp получить не удалось" not in text.lower()
             ):
                 text += "\nДанные ERP получить не удалось."
-            return AgentResult(text, steps, sorted(sources), refused=refused)
+            proposed = _proposed_order(question, steps) if not refused and "подтверд" in text.lower() else None
+            if proposed and "create_service_order" in tools:
+                calls = [ToolCall(f"prepared_order_{len(steps) + 1}", "create_service_order", proposed)]
+                messages[-1] = LLMResponse(text, calls).as_message()
+            else:
+                return AgentResult(text, steps, sorted(sources), refused=refused)
 
-        for call in response.tool_calls:
+        for call in calls:
             if len(steps) >= max_steps:
                 break
             args = call.arguments
@@ -132,6 +196,11 @@ def run_agent(
                     if key in args and args[key] not in evidence_codes:
                         error = f"{key} не подтверждён. Сначала вызови search_knowledge."
                         break
+            if not error and call.name in {"check_stock", "get_price", "create_service_order"}:
+                part = args["part_id"]
+                replacement = _known_replacement(part, steps)
+                if replacement and part not in find_codes(question):
+                    error = f"Деталь {part} заменена на {replacement}. Используй актуальную деталь."
             step = ToolStep(call.name, args)
             steps.append(step)
             if error:
